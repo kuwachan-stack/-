@@ -1,0 +1,1143 @@
+import { useState, useMemo, useEffect } from "react";
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend, ReferenceLine } from "recharts";
+
+const STRUCTURES = {
+  "木造": { label: "木造", usefulLife: 22 },
+  "軽量鉄骨": { label: "軽量鉄骨造", usefulLife: 27 },
+  "重量鉄骨": { label: "重量鉄骨造", usefulLife: 34 },
+  "RC": { label: "RC・鉄筋コンクリート造", usefulLife: 47 },
+  "SRC": { label: "SRC・鉄骨鉄筋コンクリート造", usefulLife: 47 },
+  "土地のみ": { label: "土地のみ（建物なし）", usefulLife: 0 },
+};
+
+const TAX_BRACKETS = [
+  { limit: 1950000,  rate: 0.05,  deduction: 0 },
+  { limit: 3300000,  rate: 0.10,  deduction: 97500 },
+  { limit: 6950000,  rate: 0.20,  deduction: 427500 },
+  { limit: 9000000,  rate: 0.23,  deduction: 636000 },
+  { limit: 18000000, rate: 0.33,  deduction: 1536000 },
+  { limit: 40000000, rate: 0.40,  deduction: 2796000 },
+  { limit: Infinity, rate: 0.45,  deduction: 4796000 },
+];
+
+// 法人税率（実効税率概算：法人税＋地方法人税＋住民税＋事業税）
+// 中小法人（資本金1億円以下）: 800万以下≒21% / 超≒34%
+// 大法人（資本金1億円超）: 一律≒34%
+const CORP_BRACKETS_SME = [
+  { limit: 8000000,  rate: 0.21, label: "〜800万円", detail: "法人税15%＋地方税等（軽減税率）" },
+  { limit: Infinity, rate: 0.34, label: "800万円超", detail: "法人税23.2%＋地方税等" },
+];
+const CORP_BRACKETS_LARGE = [
+  { limit: Infinity, rate: 0.34, label: "一律", detail: "法人税23.2%＋地方税等" },
+];
+function calcCorporateTax(income, corpSize) {
+  if (income <= 0) return 0;
+  const brackets = corpSize === "large" ? CORP_BRACKETS_LARGE : CORP_BRACKETS_SME;
+  let tax = 0, prev = 0;
+  for (const b of brackets) {
+    const slice = Math.min(income, b.limit) - prev;
+    if (slice <= 0) break;
+    tax += slice * b.rate;
+    prev = b.limit;
+    if (income <= b.limit) break;
+  }
+  return tax;
+}
+function corporateEffectiveTaxRate(income, corpSize) {
+  if (income <= 0) return 0;
+  return calcCorporateTax(income, corpSize) / income * 100;
+}
+
+function calcIncomeTax(income) {
+  if (income <= 0) return 0;
+  const b = TAX_BRACKETS.find(b => income <= b.limit);
+  return income * b.rate - b.deduction;
+}
+function effectiveTaxRate(income) {
+  if (income <= 0) return 0;
+  return calcIncomeTax(income) / income * 100;
+}
+
+function calcMonthlyPayment(principal, annualRate, years) {
+  if (!principal || !years) return 0;
+  if (annualRate === 0) return principal / (years * 12);
+  const r = annualRate / 100 / 12;
+  const n = years * 12;
+  return (principal * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+}
+function calcRemainingLoan(principal, annualRate, years, elapsedMonths) {
+  if (!principal || !years) return 0;
+  if (annualRate === 0) return Math.max(0, principal - (principal / (years * 12)) * elapsedMonths);
+  const r = annualRate / 100 / 12;
+  const n = years * 12;
+  const payment = (principal * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+  return Math.max(0, principal * Math.pow(1 + r, elapsedMonths) - payment * ((Math.pow(1 + r, elapsedMonths) - 1) / r));
+}
+function calcAnnualInterest(principal, annualRate, years, elapsedMonths) {
+  if (!principal || !years || annualRate === 0) return 0;
+  const r = annualRate / 100 / 12;
+  const n = years * 12;
+  const payment = (principal * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+  let total = 0;
+  for (let m = elapsedMonths; m < elapsedMonths + 12; m++) {
+    const rem = Math.max(0, principal * Math.pow(1 + r, m) - payment * ((Math.pow(1 + r, m) - 1) / r));
+    total += rem * r;
+  }
+  return total;
+}
+// 残存耐用年数0の場合の減価償却計算メソッド選択
+// method: "legal20pct" = 法定×20% / "elapsed" = 法定－経過×0.8
+function calcEffectiveLife(structure, remainingLife) {
+  const legal = STRUCTURES[structure]?.usefulLife || 22;
+  if (+remainingLife > 0) return Math.max(2, Math.round(+remainingLife));
+  // 残存0: 法定耐用年数 × 20%（最低2年）
+  return Math.max(2, Math.round(legal * 0.2));
+}
+function calcAnnualDepreciation(buildingPrice, remainingLife, structure) {
+  if (!buildingPrice) return 0;
+  const life = calcEffectiveLife(structure || "RC", remainingLife);
+  return buildingPrice / life;
+}
+function estimatePropertyTax(purchasePrice) {
+  return Math.round(+purchasePrice * 0.003);
+}
+
+const COLORS = ["#C9A84C", "#7B9E87", "#D4756B", "#6B8CAE", "#9B7EC8"];
+const formatYen = (v) => {
+  if (v === undefined || v === null || isNaN(v)) return "—";
+  if (Math.abs(v) >= 100000000) return `${(v / 100000000).toFixed(2)}億円`;
+  if (Math.abs(v) >= 10000) return `${Math.round(v / 10000)}万円`;
+  return `${Math.round(v).toLocaleString()}円`;
+};
+
+const initialProperties = [
+  { id: 1, name: "渋谷区マンション", location: "東京都渋谷区", purchasePrice: 45000000, landPrice: 20000000, buildingPrice: 25000000, structure: "RC", remainingLife: 35, currentValue: 48000000, monthlyRent: 180000, monthlyExpenses: 35000, loanAmount: 36000000, loanRate: 1.2, loanYears: 35, loanStartYear: 2020, type: "区分マンション", area: 42, landArea: 0, propertyTaxMode: "manual", propertyTaxInitial: 120000, propertyTaxByYear: {}, hasLoan: true, depMethod: "legal20pct", expenses_brokerage: 1350000, expenses_registration: 300000, expenses_acquisition_tax: 600000, expenses_stamp: 30000, expenses_insurance: 0, expenses_other: 0 },
+  { id: 2, name: "横浜市一棟アパート", location: "神奈川県横浜市", purchasePrice: 78000000, landPrice: 30000000, buildingPrice: 48000000, structure: "軽量鉄骨", remainingLife: 15, currentValue: 82000000, monthlyRent: 480000, monthlyExpenses: 95000, loanAmount: 62400000, loanRate: 1.5, loanYears: 30, loanStartYear: 2019, type: "一棟アパート", area: 320, landArea: 280, propertyTaxMode: "manual", propertyTaxInitial: 280000, propertyTaxByYear: {}, hasLoan: true, depMethod: "legal20pct", expenses_brokerage: 2574000, expenses_registration: 500000, expenses_acquisition_tax: 1200000, expenses_stamp: 60000, expenses_insurance: 0, expenses_other: 0 },
+];
+const defaultNewProp = () => ({ name: "", location: "", purchasePrice: "", landPrice: "", buildingPrice: "", structure: "RC", remainingLife: "", currentValue: "", monthlyRent: "", monthlyExpenses: "", loanAmount: "", loanRate: 1.5, loanYears: 35, loanStartYear: new Date().getFullYear(), type: "区分マンション", area: "", propertyTaxMode: "auto", propertyTaxInitial: "", propertyTaxByYear: {}, landArea: "",
+  hasLoan: true,
+  depMethod: "legal20pct",
+  expenses_brokerage: "", expenses_registration: "", expenses_acquisition_tax: "",
+  expenses_stamp: "", expenses_insurance: "", expenses_other: "",
+});
+
+export default function App() {
+  const [properties, setProperties] = useState(() => {
+    try {
+      const saved = localStorage.getItem('re_portfolio_properties');
+      return saved ? JSON.parse(saved) : initialProperties;
+    } catch { return initialProperties; }
+  });
+  const [otherIncomeSaved] = useState(() => {
+    try { return +localStorage.getItem('re_portfolio_other_income') || 5000000; } catch { return 5000000; }
+  });
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [editingTaxPropId, setEditingTaxPropId] = useState(null);
+  const [simYears, setSimYears] = useState(20);
+  const [simTarget, setSimTarget] = useState('all');
+  const [incomeTaxMode, setIncomeTaxMode] = useState("auto");
+  const [manualTaxRate, setManualTaxRate] = useState(33);
+  const [taxEntityType, setTaxEntityType] = useState("individual"); // individual | corp_sme | corp_large
+  const [taxEntity, setTaxEntity] = useState("individual"); // "individual" | "corporate"
+  const [corpSize, setCorpSize] = useState("sme"); // "sme" | "large"
+  const [otherIncome, setOtherIncome] = useState(otherIncomeSaved);
+  const [newProp, setNewProp] = useState(defaultNewProp());
+  const [editingProp, setEditingProp] = useState(null);
+  const currentYear = new Date().getFullYear();
+
+  // localStorage 自動保存
+  useEffect(() => {
+    try { localStorage.setItem('re_portfolio_properties', JSON.stringify(properties)); } catch {}
+  }, [properties]);
+  useEffect(() => {
+    try { localStorage.setItem('re_portfolio_other_income', String(otherIncome)); } catch {}
+  }, [otherIncome]);
+
+  const propertyStats = useMemo(() => properties.map(p => {
+    const elapsedMonths = (currentYear - +p.loanStartYear) * 12;
+    const monthlyPayment = calcMonthlyPayment(+p.loanAmount, +p.loanRate, +p.loanYears);
+    const remainingLoan = calcRemainingLoan(+p.loanAmount, +p.loanRate, +p.loanYears, elapsedMonths);
+    const annualRent = +p.monthlyRent * 12;
+    const annualExpenses = +p.monthlyExpenses * 12;
+    const annualInterest = calcAnnualInterest(+p.loanAmount, +p.loanRate, +p.loanYears, elapsedMonths);
+    const annualDepreciation = calcAnnualDepreciation(+p.buildingPrice, +p.remainingLife, p.structure);
+    const totalExpenses = (+p.expenses_brokerage||0) + (+p.expenses_registration||0) + (+p.expenses_acquisition_tax||0) + (+p.expenses_stamp||0) + (+p.expenses_insurance||0) + (+p.expenses_other||0);
+    const totalInvestment = +p.purchasePrice + totalExpenses;
+    const propertyTax = p.propertyTaxMode === "auto" ? estimatePropertyTax(+p.purchasePrice) : (+p.propertyTaxInitial || 0);
+    const annualCF = annualRent - annualExpenses - monthlyPayment * 12 - propertyTax;
+    const taxableRealEstateIncome = annualRent - annualExpenses - annualInterest - annualDepreciation - propertyTax;
+    const grossYield = annualRent / (+p.purchasePrice || 1) * 100;
+    const netYield = (annualRent - annualExpenses - propertyTax) / (+p.purchasePrice || 1) * 100;
+    const equity = +p.currentValue - remainingLoan;
+    const buildingRatio = +p.purchasePrice > 0 ? +p.buildingPrice / +p.purchasePrice * 100 : 0;
+    const usefulLifeRemaining = Math.max(0, +p.remainingLife - (currentYear - +p.loanStartYear));
+    return { ...p, monthlyPayment, remainingLoan, annualCF, annualRent, annualExpenses, annualInterest, annualDepreciation, propertyTax, taxableRealEstateIncome, grossYield, netYield, equity, buildingRatio, usefulLifeRemaining, totalExpenses, totalInvestment };
+  }), [properties, currentYear]);
+
+  const totals = useMemo(() => {
+    const totalTaxableRE = propertyStats.reduce((s, p) => s + p.taxableRealEstateIncome, 0);
+    const totalIncome = taxEntity === "corporate"
+      ? Math.max(0, totalTaxableRE)
+      : +otherIncome + Math.max(0, totalTaxableRE);
+    const taxRate = taxEntity === "corporate"
+      ? corporateEffectiveTaxRate(Math.max(0, totalTaxableRE), corpSize) / 100
+      : (incomeTaxMode === "manual" ? +manualTaxRate / 100 : effectiveTaxRate(totalIncome) / 100);
+    const taxOnRE = Math.max(0, totalTaxableRE) * taxRate;
+    const totalAnnualCF = propertyStats.reduce((s, p) => s + p.annualCF, 0);
+    return {
+      totalValue: propertyStats.reduce((s, p) => s + +p.currentValue, 0),
+      totalLoan: propertyStats.reduce((s, p) => s + p.remainingLoan, 0),
+      totalEquity: propertyStats.reduce((s, p) => s + p.equity, 0),
+      totalMonthlyCF: propertyStats.reduce((s, p) => s + (p.monthlyRent - p.monthlyExpenses - p.monthlyPayment - p.propertyTax / 12), 0),
+      totalAnnualCF,
+      totalAnnualCFAfterTax: totalAnnualCF - taxOnRE,
+      totalTaxableRE,
+      taxRate: taxRate * 100,
+      taxOnRE,
+      totalDepreciation: propertyStats.reduce((s, p) => s + p.annualDepreciation, 0),
+      totalPropertyTax: propertyStats.reduce((s, p) => s + p.propertyTax, 0),
+    };
+  }, [propertyStats, incomeTaxMode, manualTaxRate, otherIncome, taxEntity]);
+
+  // 減価償却終了年（物件ごと）
+  const depEndYears = useMemo(() => {
+    const targets = simTarget === 'all' ? properties : properties.filter(p => p.id === simTarget);
+    return targets
+      .filter(p => p.structure !== '土地のみ' && +p.remainingLife > 0)
+      .map(p => ({
+        name: p.name,
+        endYear: +p.loanStartYear + +p.remainingLife,
+      }));
+  }, [properties, simTarget]);
+
+  const simData = useMemo(() => {
+    const targets = simTarget === 'all' ? properties : properties.filter(p => p.id === simTarget);
+    return Array.from({ length: simYears + 1 }, (_, i) => {
+      const year = currentYear + i;
+      let totV = 0, totL = 0, totCF = 0, totDep = 0, totTax = 0, totTaxable = 0;
+      targets.forEach(p => {
+        const val = +p.currentValue * Math.pow(1.005, i);
+        const elapsed = (currentYear - +p.loanStartYear + i) * 12;
+        const rem = calcRemainingLoan(+p.loanAmount, +p.loanRate, +p.loanYears, elapsed);
+        const monthly = calcMonthlyPayment(+p.loanAmount, +p.loanRate, +p.loanYears);
+        const interest = calcAnnualInterest(+p.loanAmount, +p.loanRate, +p.loanYears, elapsed);
+        const dep = calcAnnualDepreciation(+p.buildingPrice, Math.max(0, +p.remainingLife - i), p.structure);
+        const propTax = p.propertyTaxMode === "auto" ? estimatePropertyTax(+p.purchasePrice) : (() => { const k = String(year); return p.propertyTaxByYear?.[k] ?? +p.propertyTaxInitial ?? estimatePropertyTax(+p.purchasePrice); })();
+        const rent = +p.monthlyRent * 12;
+        const exp = +p.monthlyExpenses * 12;
+        const cf = rent - exp - monthly * 12 - propTax;
+        const taxable = rent - exp - interest - dep - propTax;
+        totV += val; totL += rem; totCF += cf; totDep += dep; totTax += propTax; totTaxable += taxable;
+      });
+      const totIncome = taxEntity === "corporate"
+        ? Math.max(0, totTaxable)
+        : +otherIncome + Math.max(0, totTaxable);
+      const taxRate = taxEntity === "corporate"
+        ? corporateEffectiveTaxRate(Math.max(0, totTaxable)) / 100
+        : taxEntity === "corporate"
+          ? corporateEffectiveTaxRate(Math.max(0, totTaxable), corpSize) / 100
+          : (incomeTaxMode === "manual" ? +manualTaxRate / 100 : effectiveTaxRate(totIncome) / 100);
+      const taxOnRE = Math.max(0, totTaxable) * taxRate;
+      return { year, 資産価値: Math.round(totV / 10000), ローン残高: Math.round(totL / 10000), 純資産: Math.round((totV - totL) / 10000), 税前CF: Math.round(totCF / 10000), 税後CF: Math.round((totCF - taxOnRE) / 10000), 減価償却: Math.round(totDep / 10000), 固都税: Math.round(totTax / 10000) };
+    });
+  }, [properties, simYears, currentYear, incomeTaxMode, manualTaxRate, otherIncome, simTarget, taxEntity]);
+
+  const addProperty = () => {
+    const hasL = newProp.hasLoan;
+    const p = { ...newProp, id: Date.now(), purchasePrice: +newProp.purchasePrice, landPrice: +newProp.landPrice, buildingPrice: +newProp.buildingPrice, currentValue: +newProp.purchasePrice, monthlyRent: +newProp.monthlyRent, monthlyExpenses: +newProp.monthlyExpenses, loanAmount: hasL ? +newProp.loanAmount : 0, loanRate: hasL ? +newProp.loanRate : 0, loanYears: hasL ? +newProp.loanYears : 0, loanStartYear: hasL ? +newProp.loanStartYear : currentYear, remainingLife: newProp.structure === "土地のみ" ? 0 : (+newProp.remainingLife !== "" ? +newProp.remainingLife : STRUCTURES[newProp.structure]?.usefulLife || 0), area: +newProp.area, landArea: +newProp.landArea, propertyTaxInitial: newProp.propertyTaxMode === "auto" ? estimatePropertyTax(+newProp.purchasePrice) : +newProp.propertyTaxInitial, propertyTaxByYear: {},
+      expenses_brokerage: +newProp.expenses_brokerage||0, expenses_registration: +newProp.expenses_registration||0, expenses_acquisition_tax: +newProp.expenses_acquisition_tax||0, expenses_stamp: +newProp.expenses_stamp||0, expenses_insurance: +newProp.expenses_insurance||0, expenses_other: +newProp.expenses_other||0,
+    };
+    setProperties(prev => [...prev, p]);
+    setShowAddModal(false);
+    setNewProp(defaultNewProp());
+  };
+  const removeProperty = (id) => setProperties(prev => prev.filter(p => p.id !== id));
+  const saveProperty = () => {
+    const ep = editingProp;
+    setProperties(prev => prev.map(p => p.id !== ep.id ? p : {
+      ...ep,
+      purchasePrice: +ep.purchasePrice, landPrice: +ep.landPrice, buildingPrice: +ep.buildingPrice,
+      currentValue: +ep.purchasePrice,
+      monthlyRent: +ep.monthlyRent, monthlyExpenses: +ep.monthlyExpenses,
+      loanAmount: ep.hasLoan ? +ep.loanAmount : 0, loanRate: ep.hasLoan ? +ep.loanRate : 0, loanYears: ep.hasLoan ? +ep.loanYears : 0,
+      loanStartYear: ep.hasLoan ? +ep.loanStartYear : currentYear,
+      remainingLife: ep.structure === "土地のみ" ? 0 : (+ep.remainingLife !== "" ? +ep.remainingLife : STRUCTURES[ep.structure]?.usefulLife || 0),
+      area: +ep.area, landArea: +ep.landArea,
+      propertyTaxInitial: ep.propertyTaxMode === "auto" ? estimatePropertyTax(+ep.purchasePrice) : +ep.propertyTaxInitial,
+      expenses_brokerage: +ep.expenses_brokerage||0, expenses_registration: +ep.expenses_registration||0, expenses_acquisition_tax: +ep.expenses_acquisition_tax||0, expenses_stamp: +ep.expenses_stamp||0, expenses_insurance: +ep.expenses_insurance||0, expenses_other: +ep.expenses_other||0,
+    }));
+    setEditingProp(null);
+  };
+  const updatePropertyTax = (propId, year, value) => setProperties(prev => prev.map(p => p.id !== propId ? p : { ...p, propertyTaxByYear: { ...p.propertyTaxByYear, [year]: +value } }));
+
+  const tabs = [
+    { id: "dashboard", label: "ダッシュボード" },
+    { id: "properties", label: "物件一覧" },
+    { id: "tax", label: "税務・減価償却" },
+    { id: "simulation", label: "シミュレーション" },
+    { id: "cashflow", label: "CF分析" },
+  ];
+
+  const css = `
+    @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;600;700&family=Playfair+Display:wght@700;900&display=swap');
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: #1a1a18; } ::-webkit-scrollbar-thumb { background: #C9A84C44; border-radius: 2px; }
+    .card { background: linear-gradient(135deg, #1C1C1A 0%, #181816 100%); border: 1px solid #2A2A26; border-radius: 2px; }
+    .gold { color: #C9A84C; } .green { color: #7B9E87; } .red { color: #D4756B; } .muted { color: #666; }
+    .tab-btn { background: none; border: none; cursor: pointer; padding: 10px 18px; font-family: 'Noto Serif JP', serif; font-size: 13px; color: #666; border-bottom: 2px solid transparent; transition: all 0.2s; white-space: nowrap; }
+    .tab-btn.active { color: #C9A84C; border-bottom-color: #C9A84C; } .tab-btn:hover:not(.active) { color: #bbb; }
+    .btn-primary { background: linear-gradient(135deg, #C9A84C, #A88B35); border: none; color: #0F0F0E; padding: 8px 20px; font-family: 'Noto Serif JP', serif; font-size: 13px; font-weight: 600; cursor: pointer; border-radius: 1px; transition: opacity 0.2s; }
+    .btn-primary:hover { opacity: 0.85; } .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-ghost { background: none; border: 1px solid #2A2A26; color: #888; padding: 6px 14px; font-family: 'Noto Serif JP', serif; font-size: 12px; cursor: pointer; border-radius: 1px; transition: all 0.2s; }
+    .btn-ghost:hover { border-color: #C9A84C44; color: #C9A84C; }
+    .btn-danger { background: none; border: 1px solid #D4756B44; color: #D4756B; padding: 5px 12px; font-family: 'Noto Serif JP', serif; font-size: 12px; cursor: pointer; border-radius: 1px; transition: all 0.2s; }
+    .btn-danger:hover { background: #D4756B22; }
+    input, select { background: #111110; border: 1px solid #2A2A26; color: #E8E0D0; padding: 7px 10px; font-family: 'Noto Serif JP', serif; font-size: 13px; border-radius: 1px; width: 100%; outline: none; }
+    input:focus, select:focus { border-color: #C9A84C66; }
+    .metric-card { background: linear-gradient(135deg, #1C1C1A 0%, #181816 100%); border: 1px solid #2A2A26; padding: 18px 20px; border-radius: 2px; position: relative; overflow: hidden; }
+    .metric-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: linear-gradient(90deg, var(--accent, #C9A84C), transparent); }
+    .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.88); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 20px; }
+    .modal { background: #141412; border: 1px solid #2A2A26; padding: 28px 32px; width: 640px; max-height: 90vh; overflow-y: auto; border-radius: 2px; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .form-group label { display: block; font-size: 11px; color: #666; margin-bottom: 5px; letter-spacing: 0.05em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 1px; font-size: 11px; }
+    .badge-pos { background: #7B9E8722; color: #7B9E87; border: 1px solid #7B9E8744; }
+    .badge-neg { background: #D4756B22; color: #D4756B; border: 1px solid #D4756B44; }
+    .range-input { -webkit-appearance: none; background: #2A2A26; height: 3px; border-radius: 2px; width: 100%; }
+    .range-input::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; background: #C9A84C; border-radius: 50%; cursor: pointer; }
+    .info-row { display: flex; justify-content: space-between; align-items: center; padding: 9px 0; border-bottom: 1px solid #1A1A18; font-size: 13px; }
+    .section-title { font-size: 11px; color: #555; letter-spacing: 0.08em; margin-bottom: 14px; text-transform: uppercase; }
+    .sub-box { background: #111110; border: 1px solid #1E1E1C; padding: 12px 14px; border-radius: 1px; }
+    table { width: 100%; border-collapse: collapse; }
+    th { font-size: 11px; color: #555; font-weight: 400; padding: 8px 10px; text-align: left; border-bottom: 1px solid #2A2A26; letter-spacing: 0.04em; }
+    td { font-size: 13px; padding: 10px 10px; border-bottom: 1px solid #181816; }
+    tr:hover td { background: #1A1A18; }
+    .modal-section { font-size: 11px; color: #C9A84C; letter-spacing: 0.08em; margin-bottom: 12px; margin-top: 20px; border-bottom: 1px solid #1E1E1C; padding-bottom: 6px; }
+  `;
+
+  return (
+    <div style={{ fontFamily: "'Noto Serif JP', Georgia, serif", background: "#0F0F0E", minHeight: "100vh", color: "#E8E0D0" }}>
+      <style>{css}</style>
+
+      {/* Header */}
+      <div style={{ borderBottom: "1px solid #1E1E1C", padding: "18px 32px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 21, fontWeight: 700, letterSpacing: "0.04em" }}>
+            <span className="gold">不動産</span>投資ポートフォリオ
+          </div>
+          <div style={{ fontSize: 10, color: "#444", marginTop: 2, letterSpacing: "0.12em" }}>REAL ESTATE INVESTMENT PORTFOLIO</div>
+        </div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          <span style={{ fontSize: 11, color: "#555" }}>{properties.length}物件 | 総資産 {formatYen(totals.totalValue)}</span>
+          <button className="btn-ghost" style={{ fontSize: 11, padding: "5px 10px", color: "#555" }}
+            onClick={() => { if (window.confirm('登録データをすべてリセットしますか？')) { setProperties(initialProperties); try { localStorage.removeItem('re_portfolio_properties'); } catch {} } }}>
+            リセット
+          </button>
+          <button className="btn-primary" onClick={() => setShowAddModal(true)}>＋ 物件を追加</button>
+        </div>
+      </div>
+
+      {/* 免責事項バナー */}
+      <div style={{ background: "#1A1510", borderBottom: "1px solid #2A2218", padding: "8px 32px", display: "flex", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: 10, color: "#C9A84C44", flexShrink: 0 }}>⚠</span>
+        <span style={{ fontSize: 10, color: "#554433", lineHeight: 1.5 }}>
+          本ツールは情報提供を目的としており、投資判断・税務申告の根拠となるものではありません。税務・法務については必ず専門家にご相談ください。データはお使いのブラウザにのみ保存され、外部サーバーへの送信は行いません。
+        </span>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ borderBottom: "1px solid #1E1E1C", padding: "0 32px", display: "flex", overflowX: "auto" }}>
+        {tabs.map(t => <button key={t.id} className={`tab-btn ${activeTab === t.id ? "active" : ""}`} onClick={() => setActiveTab(t.id)}>{t.label}</button>)}
+      </div>
+
+      <div style={{ padding: "24px 32px" }}>
+
+        {/* ── DASHBOARD ── */}
+        {activeTab === "dashboard" && (
+          <div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 12, marginBottom: 18 }}>
+              {[
+                { label: "総資産価値", value: formatYen(totals.totalValue), sub: `LTV ${totals.totalValue > 0 ? (totals.totalLoan / totals.totalValue * 100).toFixed(1) : 0}%`, accent: "#C9A84C" },
+                { label: "純資産（エクイティ）", value: formatYen(totals.totalEquity), sub: `ローン残 ${formatYen(totals.totalLoan)}`, accent: "#6B8CAE" },
+                { label: "年間CF（税前）", value: formatYen(totals.totalAnnualCF), sub: `月 ${formatYen(totals.totalMonthlyCF)}`, accent: totals.totalAnnualCF >= 0 ? "#7B9E87" : "#D4756B" },
+                { label: "年間CF（税後）", value: formatYen(totals.totalAnnualCFAfterTax), sub: `税額 ${formatYen(totals.taxOnRE)}`, accent: totals.totalAnnualCFAfterTax >= 0 ? "#7B9E87" : "#D4756B" },
+                { label: "実効税率", value: `${totals.taxRate.toFixed(1)}%`, sub: `不動産所得 ${formatYen(totals.totalTaxableRE)}`, accent: "#9B7EC8" },
+              ].map((k, i) => (
+                <div key={i} className="metric-card" style={{ "--accent": k.accent }}>
+                  <div style={{ fontSize: 10, color: "#555", letterSpacing: "0.07em", marginBottom: 7 }}>{k.label}</div>
+                  <div style={{ fontSize: 17, fontWeight: 700, color: k.accent, fontFamily: "'Playfair Display', serif", lineHeight: 1.2 }}>{k.value}</div>
+                  <div style={{ fontSize: 10, color: "#555", marginTop: 6 }}>{k.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 280px", gap: 14 }}>
+              <div className="card" style={{ padding: "18px 22px" }}>
+                <div className="section-title">純資産・資産価値推移</div>
+                <ResponsiveContainer width="100%" height={210}>
+                  <LineChart data={simData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1E1E1C" />
+                    <XAxis dataKey="year" tick={{ fill: "#555", fontSize: 10 }} />
+                    <YAxis tick={{ fill: "#555", fontSize: 10 }} tickFormatter={v => `${v}万`} />
+                    <Tooltip contentStyle={{ background: "#141412", border: "1px solid #2A2A26", color: "#E8E0D0", fontSize: 11 }} formatter={v => [`${v.toLocaleString()}万円`]} />
+                    <Line type="monotone" dataKey="資産価値" stroke="#6B8CAE" strokeWidth={2} dot={false} />
+                    <Line type="monotone" dataKey="純資産" stroke="#C9A84C" strokeWidth={2} dot={false} />
+                    <Line type="monotone" dataKey="ローン残高" stroke="#D4756B" strokeWidth={1.5} dot={false} strokeDasharray="4 2" />
+                  </LineChart>
+                </ResponsiveContainer>
+                <div style={{ display: "flex", gap: 14, marginTop: 8, justifyContent: "center" }}>
+                  {[["資産価値", "#6B8CAE"], ["純資産", "#C9A84C"], ["ローン残高", "#D4756B"]].map(([l, c]) => (
+                    <div key={l} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 10, color: "#555" }}>
+                      <div style={{ width: 14, height: 2, background: c }} />{l}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="card" style={{ padding: "18px 22px" }}>
+                <div className="section-title">物件別資産割合</div>
+                <ResponsiveContainer width="100%" height={140}>
+                  <PieChart>
+                    <Pie data={propertyStats.map(p => ({ name: p.name, value: +p.currentValue }))} cx="50%" cy="50%" innerRadius={38} outerRadius={62} paddingAngle={2} dataKey="value">
+                      {propertyStats.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
+                    </Pie>
+                    <Tooltip contentStyle={{ background: "#141412", border: "1px solid #2A2A26", fontSize: 11 }} formatter={v => formatYen(v)} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                  {propertyStats.map((p, i) => (
+                    <div key={p.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <div style={{ width: 7, height: 7, borderRadius: "50%", background: COLORS[i % COLORS.length] }} />
+                        <span className="muted">{p.name}</span>
+                      </div>
+                      <span className="gold">{totals.totalValue > 0 ? (+p.currentValue / totals.totalValue * 100).toFixed(0) : 0}%</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="card" style={{ padding: "18px 22px", marginTop: 14 }}>
+              <div className="section-title">物件サマリー</div>
+              <table>
+                <thead><tr>
+                  {["物件名 / 構造", "評価額", "エクイティ", "表面利回り", "実質利回り", "固都税", "年間減価償却", "年間CF（税前）", "不動産所得"].map(h => <th key={h}>{h}</th>)}
+                </tr></thead>
+                <tbody>
+                  {propertyStats.map(p => (
+                    <tr key={p.id}>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{p.name}</div>
+                        <div style={{ fontSize: 11, color: "#555" }}>{STRUCTURES[p.structure]?.label} {p.structure !== "土地のみ" ? `／ 残${p.usefulLifeRemaining}年` : ""}</div>
+                      </td>
+                      <td className="gold">{formatYen(+p.currentValue)}</td>
+                      <td>{formatYen(p.equity)}</td>
+                      <td>{p.grossYield.toFixed(2)}%</td>
+                      <td>{p.netYield.toFixed(2)}%</td>
+                      <td className="muted">{formatYen(p.propertyTax)}</td>
+                      <td style={{ color: "#9B7EC8" }}>{formatYen(p.annualDepreciation)}</td>
+                      <td style={{ color: p.annualCF >= 0 ? "#7B9E87" : "#D4756B", fontWeight: 600 }}>{formatYen(p.annualCF)}</td>
+                      <td style={{ color: p.taxableRealEstateIncome < 0 ? "#7B9E87" : "#E8E0D0" }}>{formatYen(p.taxableRealEstateIncome)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* ── PROPERTIES ── */}
+        {activeTab === "properties" && (
+          <div>
+            {propertyStats.map((p, idx) => (
+              <div key={p.id} className="card" style={{ padding: 24, marginBottom: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 18 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <div style={{ width: 10, height: 10, borderRadius: "50%", background: COLORS[idx % COLORS.length], flexShrink: 0 }} />
+                    <div>
+                      <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 18, fontWeight: 700 }}>{p.name}</div>
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>{p.location} ｜ {p.type}{p.landArea ? ` ｜ 土地${p.landArea}㎡` : ""}{p.area && p.structure !== "土地のみ" ? ` ／ 建物${p.area}㎡` : ""}</div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="btn-ghost" onClick={() => setEditingProp({ ...p })}>編集</button>
+                    <button className="btn-danger" onClick={() => removeProperty(p.id)}>削除</button>
+                  </div>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: p.structure === "土地のみ" ? "1fr 1fr" : "1fr 1fr 1fr", gap: 12, marginBottom: 14 }}>
+                  {/* 購入価格内訳 */}
+                  <div className="sub-box">
+                    <div style={{ fontSize: 10, color: "#555", marginBottom: 8 }}>購入価格内訳</div>
+                    <div style={{ fontSize: 18, fontWeight: 700, color: "#C9A84C", fontFamily: "'Playfair Display', serif" }}>{formatYen(+p.purchasePrice)}</div>
+                    {p.totalExpenses > 0 && (
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 5, display: "flex", justifyContent: "space-between" }}>
+                        <span>諸経費</span><span style={{ color: "#D4756B" }}>+{formatYen(p.totalExpenses)}</span>
+                      </div>
+                    )}
+                    {p.totalExpenses > 0 && (
+                      <div style={{ fontSize: 11, color: "#888", marginTop: 2, display: "flex", justifyContent: "space-between" }}>
+                        <span>総投資額</span><span style={{ color: "#E8E0D0", fontWeight: 600 }}>{formatYen(p.totalInvestment)}</span>
+                      </div>
+                    )}
+                    {p.structure !== "土地のみ" ? (
+                      <>
+                        <div style={{ display: "flex", height: 5, borderRadius: 3, overflow: "hidden", margin: "10px 0 8px" }}>
+                          <div style={{ width: `${100 - p.buildingRatio}%`, background: "#6B8CAE" }} />
+                          <div style={{ width: `${p.buildingRatio}%`, background: "#C9A84C" }} />
+                        </div>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                          <span style={{ color: "#6B8CAE" }}>土地 {formatYen(+p.landPrice)}<br/>({(100 - p.buildingRatio).toFixed(0)}%)</span>
+                          <span style={{ color: "#C9A84C", textAlign: "right" }}>建物 {formatYen(+p.buildingPrice)}<br/>({p.buildingRatio.toFixed(0)}%)</span>
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ fontSize: 12, color: "#6B8CAE", marginTop: 8 }}>土地のみ（建物なし・減価償却なし）</div>
+                    )}
+                  </div>
+
+                  {/* 建物構造（土地のみの場合は非表示） */}
+                  {p.structure !== "土地のみ" && (
+                    <div className="sub-box">
+                      <div style={{ fontSize: 10, color: "#555", marginBottom: 8 }}>建物構造・耐用年数</div>
+                      <div style={{ fontSize: 15, fontWeight: 700 }}>{STRUCTURES[p.structure]?.label || p.structure}</div>
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 6 }}>法定耐用年数 {STRUCTURES[p.structure]?.usefulLife}年</div>
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 3 }}>
+                        取得時残存 {p.remainingLife}年 → 現在 <span style={{ color: p.usefulLifeRemaining > 5 ? "#7B9E87" : "#D4756B" }}>{p.usefulLifeRemaining}年</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#9B7EC8", marginTop: 6 }}>減価償却 {formatYen(p.annualDepreciation)}/年</div>
+                    </div>
+                  )}
+
+                  {/* 固都税 */}
+                  <div className="sub-box">
+                    <div style={{ fontSize: 10, color: "#555", marginBottom: 8 }}>固定資産税・都市計画税</div>
+                    <div style={{ fontSize: 18, fontWeight: 700, fontFamily: "'Playfair Display', serif" }}>{formatYen(p.propertyTax)}/年</div>
+                    <div style={{ fontSize: 11, color: "#555", marginTop: 6 }}>{p.propertyTaxMode === "auto" ? "自動推計（購入価格×0.3%）" : "手動入力"}</div>
+                    <button className="btn-ghost" style={{ marginTop: 8, fontSize: 11, padding: "4px 10px" }} onClick={() => setEditingTaxPropId(editingTaxPropId === p.id ? null : p.id)}>
+                      {editingTaxPropId === p.id ? "▲ 閉じる" : "▼ 年別に編集"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* 年別固都税 */}
+                {editingTaxPropId === p.id && (
+                  <div style={{ background: "#111110", border: "1px solid #1E1E1C", padding: "14px 16px", borderRadius: 1, marginBottom: 14 }}>
+                    <div style={{ fontSize: 11, color: "#666", marginBottom: 12 }}>年別 固定資産税・都市計画税（空欄 = 初期値 {formatYen(+p.propertyTaxInitial)} を使用）</div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10 }}>
+                      {Array.from({ length: Math.min(simYears, 18) }, (_, i) => {
+                        const yr = currentYear + i;
+                        const val = p.propertyTaxByYear?.[String(yr)] ?? "";
+                        return (
+                          <div key={yr} className="form-group">
+                            <label>{yr}年</label>
+                            <input type="number" value={val} placeholder={p.propertyTaxInitial || ""} onChange={e => updatePropertyTax(p.id, String(yr), e.target.value)} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10 }}>
+                  {[
+                    { label: "現在評価額", value: formatYen(+p.currentValue), color: "#C9A84C" },
+                    { label: "ローン残高", value: formatYen(p.remainingLoan), color: "#D4756B" },
+                    { label: "純資産", value: formatYen(p.equity), color: "#7B9E87" },
+                    { label: "年間CF（税前）", value: formatYen(p.annualCF), color: p.annualCF >= 0 ? "#7B9E87" : "#D4756B" },
+                    { label: "実質利回り", value: `${p.netYield.toFixed(2)}%`, color: "#C9A84C" },
+                    { label: "不動産所得（税務）", value: formatYen(p.taxableRealEstateIncome), color: p.taxableRealEstateIncome < 0 ? "#7B9E87" : "#E8E0D0" },
+                  ].map(({ label, value, color }) => (
+                    <div key={label} className="sub-box">
+                      <div style={{ fontSize: 10, color: "#555", marginBottom: 4 }}>{label}</div>
+                      <div style={{ fontSize: 14, fontWeight: 700, color }}>{value}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* ── TAX ── */}
+        {activeTab === "tax" && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 360px", gap: 16 }}>
+            <div>
+              {propertyStats.map((p, i) => (
+                <div key={p.id} className="card" style={{ padding: 22, marginBottom: 14 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+                    <div style={{ width: 8, height: 8, borderRadius: "50%", background: COLORS[i % COLORS.length] }} />
+                    <div style={{ fontFamily: "'Playfair Display', serif", fontWeight: 700 }}>{p.name}</div>
+                    <div style={{ marginLeft: "auto", fontSize: 11, color: "#555", border: "1px solid #2A2A26", padding: "2px 8px" }}>{STRUCTURES[p.structure]?.label}</div>
+                  </div>
+                  <div className="info-row"><span className="muted">建物価格（減価償却対象）</span><span>{formatYen(+p.buildingPrice)}</span></div>
+                  <div className="info-row"><span className="muted">取得時残存耐用年数</span><span>{p.remainingLife}年</span></div>
+                  <div className="info-row"><span className="muted">現在残存耐用年数</span><span style={{ color: p.usefulLifeRemaining > 5 ? "#7B9E87" : "#D4756B" }}>{p.usefulLifeRemaining}年</span></div>
+                  <div className="info-row"><span className="muted">年間減価償却費（定額法）</span><span style={{ color: "#9B7EC8", fontWeight: 600 }}>{formatYen(p.annualDepreciation)}</span></div>
+                  <div className="info-row"><span className="muted">年間利子支払い（経費算入）</span><span className="muted">{formatYen(p.annualInterest)}</span></div>
+                  <div className="info-row"><span className="muted">固定資産税・都市計画税</span><span className="muted">{formatYen(p.propertyTax)}</span></div>
+                  <div style={{ borderTop: "1px solid #2A2A26", marginTop: 4, paddingTop: 12 }}>
+                    <div style={{ fontSize: 10, color: "#555", marginBottom: 6 }}>家賃収入 − 経費 − 利子 − 減価償却 − 固都税</div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontWeight: 600 }}>不動産所得（税務上）</span>
+                      <span style={{ fontWeight: 700, fontSize: 16, color: p.taxableRealEstateIncome < 0 ? "#7B9E87" : "#E8E0D0" }}>
+                        {p.taxableRealEstateIncome >= 0 ? "+" : ""}{formatYen(p.taxableRealEstateIncome)}
+                      </span>
+                    </div>
+                    {p.taxableRealEstateIncome < 0 && <div style={{ fontSize: 11, color: "#7B9E87", marginTop: 4 }}>損益通算により給与所得を圧縮できます</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div>
+              {/* 所得税設定 */}
+              <div className="card" style={{ padding: 22, marginBottom: 14 }}>
+                <div className="section-title">税率設定</div>
+
+                {/* 個人 / 法人 切替 */}
+                <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+                  {[["individual", "個人（所得税・累進課税）"], ["corporate", "法人（法人税）"]].map(([v, l]) => (
+                    <button key={v} onClick={() => setTaxEntity(v)}
+                      style={{ flex: 1, padding: "9px 6px", fontSize: 12, cursor: "pointer", border: `1px solid ${taxEntity === v ? "#C9A84C" : "#2A2A26"}`, background: taxEntity === v ? "#C9A84C11" : "none", color: taxEntity === v ? "#C9A84C" : "#666", borderRadius: 1, fontFamily: "'Noto Serif JP', serif" }}>
+                      {l}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 個人：給与所得入力 */}
+                {taxEntity === "individual" && (
+                  <div className="form-group" style={{ marginBottom: 14 }}>
+                    <label>その他の所得（給与・事業所得等）</label>
+                    <input type="number" value={otherIncome} onChange={e => setOtherIncome(+e.target.value)} placeholder="5000000" />
+                    <div style={{ fontSize: 10, color: "#555", marginTop: 4 }}>不動産所得と合算し、累進税率で実効税率を自動計算します</div>
+                  </div>
+                )}
+
+                {/* 法人：中小/大法人サブ選択 */}
+                {taxEntity === "corporate" && (
+                  <div style={{ marginBottom: 14 }}>
+                    <div style={{ fontSize: 11, color: "#666", marginBottom: 8 }}>法人規模</div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {[["sme", "中小法人", "資本金1億円以下"], ["large", "大法人", "資本金1億円超"]].map(([v, l, sub]) => (
+                        <button key={v} onClick={() => setCorpSize(v)}
+                          style={{ flex: 1, padding: "8px 6px", fontSize: 12, cursor: "pointer", border: `1px solid ${corpSize === v ? "#C9A84C" : "#2A2A26"}`, background: corpSize === v ? "#C9A84C11" : "none", color: corpSize === v ? "#C9A84C" : "#666", borderRadius: 1, fontFamily: "'Noto Serif JP', serif", lineHeight: 1.4 }}>
+                          {l}<br/><span style={{ fontSize: 10, opacity: 0.7 }}>{sub}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ background: "#111110", border: "1px solid #1E1E1C", padding: "8px 12px", borderRadius: 1, fontSize: 10, color: "#555", marginTop: 10 }}>
+                      {corpSize === "sme"
+                        ? "所得800万円以下：実効約21%　超：実効約34%（法人税＋地方法人税＋住民税＋事業税の概算）"
+                        : "一律実効約34%（法人税23.2%＋地方法人税＋住民税＋事業税の概算）"}
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ borderTop: "1px solid #1E1E1C", paddingTop: 14 }}>
+                  <div className="info-row"><span className="muted">不動産所得合計</span><span>{formatYen(totals.totalTaxableRE)}</span></div>
+                  <div className="info-row">
+                    <span className="muted">実効税率</span>
+                    <span className="gold" style={{ fontWeight: 700 }}>{totals.taxRate.toFixed(1)}%</span>
+                  </div>
+                  <div className="info-row">
+                    <span className="muted">{taxEntity === "corporate" ? "法人税額（不動産分）" : "所得税額（不動産分）"}</span>
+                    <span style={{ color: "#D4756B" }}>{formatYen(totals.taxOnRE)}</span>
+                  </div>
+                  <div className="info-row"><span className="muted">年間CF（税前）</span><span>{formatYen(totals.totalAnnualCF)}</span></div>
+                  <div className="info-row" style={{ borderBottom: "none" }}>
+                    <span style={{ fontWeight: 600 }}>年間CF（税後）</span>
+                    <span style={{ fontWeight: 700, fontSize: 16, color: totals.totalAnnualCFAfterTax >= 0 ? "#7B9E87" : "#D4756B" }}>{formatYen(totals.totalAnnualCFAfterTax)}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 税率速算表 */}
+              <div className="card" style={{ padding: 22 }}>
+                {taxEntity === "individual" ? (
+                  <>
+                    <div className="section-title">所得税速算表</div>
+                    <table>
+                      <thead><tr><th>課税所得</th><th>税率</th></tr></thead>
+                      <tbody>
+                        {TAX_BRACKETS.map((b, i) => {
+                          const lower = i === 0 ? 0 : TAX_BRACKETS[i - 1].limit;
+                          const totalInc = +otherIncome + Math.max(0, totals.totalTaxableRE);
+                          const isCurrent = totalInc > lower && totalInc <= b.limit;
+                          return (
+                            <tr key={i} style={{ background: isCurrent ? "#C9A84C0E" : "transparent" }}>
+                              <td style={{ fontSize: 11, color: isCurrent ? "#C9A84C" : "#666" }}>
+                                {lower === 0 ? "〜195万" : `${(lower / 10000).toFixed(0)}万〜`}{b.limit === Infinity ? "" : `${(b.limit / 10000).toFixed(0)}万`}
+                                {isCurrent && " ◀ 現在"}
+                              </td>
+                              <td style={{ color: isCurrent ? "#C9A84C" : "#888", fontWeight: isCurrent ? 700 : 400, fontSize: 13 }}>{(b.rate * 100).toFixed(0)}%</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </>
+                ) : (
+                  (() => {
+                    const brackets = corpSize === "large" ? CORP_BRACKETS_LARGE : CORP_BRACKETS_SME;
+                    const reIncome = Math.max(0, totals.totalTaxableRE);
+                    return (
+                      <>
+                        <div className="section-title">法人税率表（{corpSize === "sme" ? "中小法人" : "大法人"}）</div>
+                        <table>
+                          <thead><tr><th>課税所得</th><th>実効税率</th><th>内訳</th></tr></thead>
+                          <tbody>
+                            {brackets.map((b, i) => {
+                              const prev = i === 0 ? 0 : brackets[i-1].limit;
+                              const isCurrent = reIncome > prev && (i === brackets.length - 1 || reIncome <= b.limit);
+                              return (
+                                <tr key={i} style={{ background: isCurrent ? "#C9A84C0E" : "transparent" }}>
+                                  <td style={{ fontSize: 11, color: isCurrent ? "#C9A84C" : "#666" }}>
+                                    {b.label}{isCurrent && " ◀ 現在"}
+                                  </td>
+                                  <td style={{ color: isCurrent ? "#C9A84C" : "#888", fontWeight: isCurrent ? 700 : 400, fontSize: 13 }}>{(b.rate * 100).toFixed(0)}%</td>
+                                  <td style={{ fontSize: 10, color: "#555" }}>{b.detail}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                        <div style={{ fontSize: 10, color: "#444", marginTop: 12, lineHeight: 1.6 }}>
+                          ※実効税率は概算値です。正確な税額は税理士にご相談ください。
+                        </div>
+                      </>
+                    );
+                  })()
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── SIMULATION ── */}
+        {activeTab === "simulation" && (
+          <div>
+            {/* コントロールバー */}
+            <div className="card" style={{ padding: "14px 22px", marginBottom: 14, display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                <div style={{ fontSize: 11, color: "#666" }}>対象物件</div>
+                <select value={simTarget} onChange={e => setSimTarget(e.target.value === 'all' ? 'all' : +e.target.value)}
+                  style={{ background: "#111110", border: "1px solid #2A2A26", color: "#E8E0D0", padding: "5px 10px", fontSize: 12, fontFamily: "'Noto Serif JP', serif", borderRadius: 1, outline: "none", cursor: "pointer" }}>
+                  <option value="all">ポートフォリオ全体</option>
+                  {properties.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 200 }}>
+                <div style={{ fontSize: 11, color: "#666", whiteSpace: "nowrap" }}>期間</div>
+                <input type="range" min="5" max="40" value={simYears} onChange={e => setSimYears(+e.target.value)} className="range-input" style={{ flex: 1 }} />
+                <div style={{ fontSize: 18, fontWeight: 700, color: "#C9A84C", fontFamily: "'Playfair Display', serif", minWidth: 52 }}>{simYears}年</div>
+              </div>
+              {simTarget !== 'all' && (() => {
+                const tp = properties.find(p => p.id === simTarget);
+                if (!tp || tp.structure === '土地のみ') return null;
+                const endYear = +tp.loanStartYear + +tp.remainingLife;
+                return (
+                  <div style={{ fontSize: 11, color: "#9B7EC8", border: "1px solid #9B7EC844", padding: "4px 10px", borderRadius: 1, whiteSpace: "nowrap" }}>
+                    減価償却終了: {endYear}年
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="card" style={{ padding: "18px 22px", marginBottom: 14 }}>
+              <div className="section-title">資産・ローン推移（万円）</div>
+              <ResponsiveContainer width="100%" height={230}>
+                <LineChart data={simData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1E1E1C" />
+                  <XAxis dataKey="year" tick={{ fill: "#555", fontSize: 10 }} />
+                  <YAxis tick={{ fill: "#555", fontSize: 10 }} tickFormatter={v => `${v}万`} />
+                  <Tooltip contentStyle={{ background: "#141412", border: "1px solid #2A2A26", color: "#E8E0D0", fontSize: 11 }} formatter={v => [`${v.toLocaleString()}万円`]} />
+                  <Line type="monotone" dataKey="資産価値" stroke="#6B8CAE" strokeWidth={2} dot={false} />
+                  <Line type="monotone" dataKey="純資産" stroke="#C9A84C" strokeWidth={2.5} dot={false} />
+                  <Line type="monotone" dataKey="ローン残高" stroke="#D4756B" strokeWidth={1.5} dot={false} strokeDasharray="5 3" />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginBottom: 14 }}>
+              <div className="card" style={{ padding: "18px 22px" }}>
+                <div className="section-title">年間CF推移 — 税前・税後（万円）</div>
+                <ResponsiveContainer width="100%" height={200}>
+                  <BarChart data={simData.filter((_, i) => i % 2 === 0 || i === simData.length - 1)}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1E1E1C" />
+                    <XAxis dataKey="year" tick={{ fill: "#555", fontSize: 10 }} />
+                    <YAxis tick={{ fill: "#555", fontSize: 10 }} tickFormatter={v => `${v}万`} />
+                    <Tooltip contentStyle={{ background: "#141412", border: "1px solid #2A2A26", fontSize: 11 }} formatter={v => [`${v.toLocaleString()}万円`]} />
+                    <Bar dataKey="税前CF" fill="#6B8CAE88" radius={[2, 2, 0, 0]} />
+                    <Bar dataKey="税後CF" fill="#C9A84C" radius={[2, 2, 0, 0]} />
+                    <Legend wrapperStyle={{ fontSize: 10, color: "#555" }} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+
+              <div className="card" style={{ padding: "18px 22px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14 }}>
+                  <div className="section-title" style={{ marginBottom: 0 }}>減価償却・固都税推移（万円）</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" }}>
+                    {depEndYears.map((d, i) => (
+                      <div key={i} style={{ fontSize: 10, color: "#9B7EC8", display: "flex", alignItems: "center", gap: 5 }}>
+                        <div style={{ width: 10, height: 2, background: "#9B7EC8", borderRadius: 1 }} />
+                        {d.name} 償却終了: <strong>{d.endYear}年</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <ResponsiveContainer width="100%" height={200}>
+                  <LineChart data={simData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1E1E1C" />
+                    <XAxis dataKey="year" tick={{ fill: "#555", fontSize: 10 }} />
+                    <YAxis tick={{ fill: "#555", fontSize: 10 }} tickFormatter={v => `${v}万`} />
+                    <Tooltip contentStyle={{ background: "#141412", border: "1px solid #2A2A26", fontSize: 11 }} formatter={v => [`${v.toLocaleString()}万円`]} />
+                    {depEndYears.map((d, i) => (
+                      <ReferenceLine key={i} x={d.endYear} stroke="#9B7EC8" strokeDasharray="4 3" strokeWidth={1.5}
+                        label={{ value: `${d.endYear}年`, position: "top", fontSize: 9, fill: "#9B7EC8" }} />
+                    ))}
+                    <Line type="monotone" dataKey="減価償却" stroke="#9B7EC8" strokeWidth={2} dot={false} />
+                    <Line type="monotone" dataKey="固都税" stroke="#D4756B" strokeWidth={1.5} dot={false} strokeDasharray="4 2" />
+                    <Legend wrapperStyle={{ fontSize: 10, color: "#555" }} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="card" style={{ padding: "18px 22px" }}>
+              <div className="section-title">マイルストーン</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12 }}>
+                {[5, 10, 20, simYears].filter((v, i, a) => a.indexOf(v) === i).map(yr => {
+                  const d = simData[Math.min(yr, simData.length - 1)];
+                  if (!d) return null;
+                  return (
+                    <div key={yr} className="sub-box">
+                      <div style={{ fontSize: 10, color: "#555", marginBottom: 8 }}>{yr}年後（{currentYear + yr}年）</div>
+                      <div style={{ fontSize: 15, fontWeight: 700, color: "#C9A84C" }}>{d.純資産.toLocaleString()}万円</div>
+                      <div style={{ fontSize: 10, color: "#555", marginTop: 2 }}>純資産</div>
+                      <div style={{ fontSize: 12, color: "#7B9E87", marginTop: 6 }}>税後CF {d.税後CF.toLocaleString()}万/年</div>
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>税前CF {d.税前CF.toLocaleString()}万/年</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── CASHFLOW ── */}
+        {activeTab === "cashflow" && (
+          <div>
+            <div className="card" style={{ padding: 22, marginBottom: 14 }}>
+              <div className="section-title">ポートフォリオ合計 — 月次キャッシュフロー</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 12 }}>
+                {[
+                  { label: "家賃収入", value: propertyStats.reduce((s, p) => s + p.monthlyRent, 0), color: "#7B9E87" },
+                  { label: "経費合計", value: -propertyStats.reduce((s, p) => s + p.monthlyExpenses, 0), color: "#D4756B" },
+                  { label: "返済合計", value: -propertyStats.reduce((s, p) => s + p.monthlyPayment, 0), color: "#D4756B" },
+                  { label: "固都税（月換算）", value: -totals.totalPropertyTax / 12, color: "#D4756B" },
+                  { label: "月次CF（税前）", value: totals.totalMonthlyCF, color: totals.totalMonthlyCF >= 0 ? "#C9A84C" : "#D4756B" },
+                ].map(({ label, value, color }) => (
+                  <div key={label} className="sub-box" style={{ textAlign: "center" }}>
+                    <div style={{ fontSize: 10, color: "#555", marginBottom: 6 }}>{label}</div>
+                    <div style={{ fontSize: 15, fontWeight: 700, color, fontFamily: "'Playfair Display', serif" }}>{value >= 0 ? "+" : ""}{formatYen(value)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {propertyStats.map((p, i) => {
+              const mcf = p.monthlyRent - p.monthlyExpenses - p.monthlyPayment - p.propertyTax / 12;
+              const items = [
+                { label: "家賃収入", value: p.monthlyRent, type: "income" },
+                { label: "管理費・経費", value: -p.monthlyExpenses, type: "expense" },
+                { label: "ローン返済（元利）", value: -p.monthlyPayment, type: "expense" },
+                { label: "固都税（月換算）", value: -p.propertyTax / 12, type: "expense" },
+                { label: "減価償却（月換算・非キャッシュ）", value: p.annualDepreciation / 12, type: "noncash" },
+                { label: "月次CF（税前）", value: mcf, type: mcf >= 0 ? "profit" : "loss" },
+              ];
+              return (
+                <div key={p.id} className="card" style={{ padding: 22, marginBottom: 12 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+                    <div style={{ width: 9, height: 9, borderRadius: "50%", background: COLORS[i % COLORS.length] }} />
+                    <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 16, fontWeight: 700 }}>{p.name}</div>
+                    <span className={mcf >= 0 ? "badge badge-pos" : "badge badge-neg"} style={{ marginLeft: "auto" }}>月次 {formatYen(mcf)}</span>
+                  </div>
+                  {items.map(item => (
+                    <div key={item.label} className="info-row">
+                      <span style={{ color: item.type === "noncash" ? "#555" : "#888", fontStyle: item.type === "noncash" ? "italic" : "normal" }}>{item.label}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <div style={{ width: 100, height: 3, background: "#1A1A18", borderRadius: 2, overflow: "hidden" }}>
+                          <div style={{ height: "100%", width: `${Math.min(100, Math.abs(item.value) / (p.monthlyRent || 1) * 100)}%`, background: item.type === "income" ? "#7B9E87" : item.type === "expense" ? "#D4756B" : item.type === "noncash" ? "#9B7EC8" : item.type === "profit" ? "#C9A84C" : "#D4756B" }} />
+                        </div>
+                        <span style={{ minWidth: 85, textAlign: "right", fontSize: 13, fontWeight: item.type === "profit" || item.type === "loss" ? 700 : 400, color: item.type === "income" ? "#7B9E87" : item.type === "expense" ? "#D4756B" : item.type === "noncash" ? "#9B7EC8" : item.type === "profit" ? "#C9A84C" : "#D4756B" }}>
+                          {item.value >= 0 ? "+" : ""}{formatYen(item.value)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10, marginTop: 14 }}>
+                    {[
+                      { label: "表面利回り", value: `${p.grossYield.toFixed(2)}%` },
+                      { label: "実質利回り", value: `${p.netYield.toFixed(2)}%` },
+                      { label: "年間CF（税前）", value: formatYen(p.annualCF) },
+                      { label: "不動産所得（税務）", value: formatYen(p.taxableRealEstateIncome) },
+                    ].map(({ label, value }) => (
+                      <div key={label} className="sub-box" style={{ textAlign: "center" }}>
+                        <div style={{ fontSize: 10, color: "#555", marginBottom: 4 }}>{label}</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#C9A84C" }}>{value}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ── 物件追加モーダル ── */}
+      {showAddModal && (
+        <div className="modal-overlay" onClick={e => e.target === e.currentTarget && setShowAddModal(false)}>
+          <div className="modal">
+            <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 20, fontWeight: 700, marginBottom: 20 }}>
+              物件を<span className="gold">追加</span>
+            </div>
+
+            <div className="modal-section" style={{ marginTop: 0 }}>基本情報</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>物件名 *</label><input value={newProp.name} onChange={e => setNewProp(p => ({ ...p, name: e.target.value }))} placeholder="例：渋谷区マンション" /></div>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>所在地</label><input value={newProp.location} onChange={e => setNewProp(p => ({ ...p, location: e.target.value }))} placeholder="例：東京都渋谷区" /></div>
+              <div className="form-group"><label>物件タイプ</label><select value={newProp.type} onChange={e => setNewProp(p => ({ ...p, type: e.target.value }))}>{["区分マンション", "一棟アパート", "一棟マンション", "戸建て", "商業物件", "土地"].map(v => <option key={v}>{v}</option>)}</select></div>
+              {newProp.type !== "区分マンション" && (
+                <div className="form-group"><label>土地面積（㎡）</label><input type="number" value={newProp.landArea} onChange={e => setNewProp(p => ({ ...p, landArea: e.target.value }))} placeholder="100" /></div>
+              )}
+              {newProp.structure !== "土地のみ" && (
+                <div className="form-group"><label>建物面積（㎡）</label><input type="number" value={newProp.area} onChange={e => setNewProp(p => ({ ...p, area: e.target.value }))} placeholder="42" /></div>
+              )}
+            </div>
+
+            <div className="modal-section">購入価格・土地建物内訳</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>購入価格（円）</label><input type="number" value={newProp.purchasePrice} onChange={e => setNewProp(p => ({ ...p, purchasePrice: e.target.value }))} placeholder="45000000" /></div>
+              <div className="form-group"><label>土地価格（円）</label><input type="number" value={newProp.landPrice} onChange={e => setNewProp(p => ({ ...p, landPrice: e.target.value }))} placeholder="20000000" /></div>
+              {newProp.structure !== "土地のみ" && (
+                <div className="form-group"><label>建物価格（円）</label><input type="number" value={newProp.buildingPrice} onChange={e => setNewProp(p => ({ ...p, buildingPrice: e.target.value }))} placeholder="25000000" /></div>
+              )}
+            </div>
+
+            <div className="modal-section">建物構造・耐用年数</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group">
+                <label>建物構造</label>
+                <select value={newProp.structure} onChange={e => setNewProp(p => ({ ...p, structure: e.target.value, remainingLife: STRUCTURES[e.target.value]?.usefulLife || "", buildingPrice: e.target.value === "土地のみ" ? 0 : p.buildingPrice }))}>
+                  {Object.entries(STRUCTURES).map(([k, v]) => (
+                    <option key={k} value={k}>{v.label}{v.usefulLife > 0 ? `（法定${v.usefulLife}年）` : ""}</option>
+                  ))}
+                </select>
+              </div>
+              {newProp.structure !== "土地のみ" && (
+                <div className="form-group">
+                  <label>取得時残存耐用年数（年）</label>
+                  <input type="number" value={newProp.remainingLife} onChange={e => setNewProp(p => ({ ...p, remainingLife: e.target.value }))} placeholder={STRUCTURES[newProp.structure]?.usefulLife || ""} />
+                  <div style={{ fontSize: 10, color: "#555", marginTop: 3 }}>新築=法定耐用年数 / 中古=残存年数 / 0=自動計算</div>
+                </div>
+              )}
+              {newProp.structure !== "土地のみ" && (+newProp.remainingLife === 0 || newProp.remainingLife === "0") && (
+                <div className="form-group" style={{ gridColumn: "span 2" }}>
+                  <div style={{ background: "#111110", border: "1px solid #9B7EC844", padding: "8px 12px", borderRadius: 1, fontSize: 11, color: "#9B7EC8" }}>
+                    残存耐用年数0のため、法定耐用年数 × 20%（最低2年）で減価償却を自動計算します
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="modal-section">取得時諸経費</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group"><label>仲介手数料（円）</label><input type="number" value={newProp.expenses_brokerage} onChange={e => setNewProp(p => ({ ...p, expenses_brokerage: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>登記費用（登録免許税・司法書士）</label><input type="number" value={newProp.expenses_registration} onChange={e => setNewProp(p => ({ ...p, expenses_registration: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>不動産取得税（円）</label><input type="number" value={newProp.expenses_acquisition_tax} onChange={e => setNewProp(p => ({ ...p, expenses_acquisition_tax: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>印紙代（円）</label><input type="number" value={newProp.expenses_stamp} onChange={e => setNewProp(p => ({ ...p, expenses_stamp: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>火災・地震保険（円）</label><input type="number" value={newProp.expenses_insurance} onChange={e => setNewProp(p => ({ ...p, expenses_insurance: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>その他（円）</label><input type="number" value={newProp.expenses_other} onChange={e => setNewProp(p => ({ ...p, expenses_other: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group" style={{ gridColumn: "span 2" }}>
+                <div style={{ background: "#111110", border: "1px solid #1E1E1C", padding: "10px 12px", borderRadius: 1, display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                  <span style={{ color: "#666" }}>諸経費合計</span>
+                  <span style={{ color: "#C9A84C", fontWeight: 700 }}>{formatYen((+newProp.expenses_brokerage||0)+(+newProp.expenses_registration||0)+(+newProp.expenses_acquisition_tax||0)+(+newProp.expenses_stamp||0)+(+newProp.expenses_insurance||0)+(+newProp.expenses_other||0))}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-section">収支情報</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group"><label>月額家賃（円）</label><input type="number" value={newProp.monthlyRent} onChange={e => setNewProp(p => ({ ...p, monthlyRent: e.target.value }))} placeholder="180000" /></div>
+              <div className="form-group"><label>月額経費（円）</label><input type="number" value={newProp.monthlyExpenses} onChange={e => setNewProp(p => ({ ...p, monthlyExpenses: e.target.value }))} placeholder="35000" /></div>
+            </div>
+
+            <div className="modal-section">固定資産税・都市計画税</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group">
+                <label>入力方法</label>
+                <select value={newProp.propertyTaxMode} onChange={e => setNewProp(p => ({ ...p, propertyTaxMode: e.target.value }))}>
+                  <option value="auto">自動推計（購入価格×0.3%）</option>
+                  <option value="manual">手動入力</option>
+                </select>
+              </div>
+              {newProp.propertyTaxMode === "manual" && (
+                <div className="form-group"><label>年額（円）</label><input type="number" value={newProp.propertyTaxInitial} onChange={e => setNewProp(p => ({ ...p, propertyTaxInitial: e.target.value }))} placeholder="120000" /></div>
+              )}
+            </div>
+
+            <div className="modal-section">ローン情報</div>
+            <div style={{ marginBottom: 14 }}>
+              <div style={{ display: "flex", gap: 8 }}>
+                {[["true", "ローンあり"], ["false", "ローンなし（現金購入）"]].map(([v, l]) => (
+                  <button key={v} onClick={() => setNewProp(p => ({ ...p, hasLoan: v === "true" }))}
+                    style={{ flex: 1, padding: "8px", fontSize: 12, cursor: "pointer", border: `1px solid ${String(newProp.hasLoan) === v ? "#C9A84C" : "#2A2A26"}`, background: String(newProp.hasLoan) === v ? "#C9A84C11" : "none", color: String(newProp.hasLoan) === v ? "#C9A84C" : "#666", borderRadius: 1, fontFamily: "'Noto Serif JP', serif" }}>{l}</button>
+                ))}
+              </div>
+            </div>
+            {newProp.hasLoan && (
+              <div className="form-grid" style={{ marginBottom: 22 }}>
+                <div className="form-group"><label>ローン金額（円）</label><input type="number" value={newProp.loanAmount} onChange={e => setNewProp(p => ({ ...p, loanAmount: e.target.value }))} placeholder="36000000" /></div>
+                <div className="form-group"><label>金利（%）</label><input type="number" step="0.1" value={newProp.loanRate} onChange={e => setNewProp(p => ({ ...p, loanRate: e.target.value }))} /></div>
+                <div className="form-group"><label>返済年数（年）</label><input type="number" value={newProp.loanYears} onChange={e => setNewProp(p => ({ ...p, loanYears: e.target.value }))} /></div>
+                <div className="form-group"><label>ローン開始年</label><input type="number" value={newProp.loanStartYear} onChange={e => setNewProp(p => ({ ...p, loanStartYear: e.target.value }))} /></div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
+              <button className="btn-primary" onClick={addProperty} style={{ flex: 1 }} disabled={!newProp.name}>追加する</button>
+              <button className="btn-ghost" onClick={() => setShowAddModal(false)} style={{ flex: 1 }}>キャンセル</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── 物件編集モーダル ── */}
+      {editingProp && (
+        <div className="modal-overlay" onClick={e => e.target === e.currentTarget && setEditingProp(null)}>
+          <div className="modal">
+            <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 20, fontWeight: 700, marginBottom: 20 }}>
+              物件を<span className="gold">編集</span>
+            </div>
+
+            <div className="modal-section" style={{ marginTop: 0 }}>基本情報</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>物件名 *</label><input value={editingProp.name} onChange={e => setEditingProp(p => ({ ...p, name: e.target.value }))} /></div>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>所在地</label><input value={editingProp.location} onChange={e => setEditingProp(p => ({ ...p, location: e.target.value }))} /></div>
+              <div className="form-group">
+                <label>物件タイプ</label>
+                <select value={editingProp.type} onChange={e => setEditingProp(p => ({ ...p, type: e.target.value }))}>
+                  {["区分マンション", "一棟アパート", "一棟マンション", "戸建て", "商業物件", "土地"].map(v => <option key={v}>{v}</option>)}
+                </select>
+              </div>
+              {editingProp.type !== "区分マンション" && (
+                <div className="form-group"><label>土地面積（㎡）</label><input type="number" value={editingProp.landArea ?? ""} onChange={e => setEditingProp(p => ({ ...p, landArea: e.target.value }))} /></div>
+              )}
+              {editingProp.structure !== "土地のみ" && (
+                <div className="form-group"><label>建物面積（㎡）</label><input type="number" value={editingProp.area ?? ""} onChange={e => setEditingProp(p => ({ ...p, area: e.target.value }))} /></div>
+              )}
+            </div>
+
+            <div className="modal-section">購入価格・土地建物内訳</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group" style={{ gridColumn: "span 2" }}><label>購入価格（円）</label><input type="number" value={editingProp.purchasePrice} onChange={e => setEditingProp(p => ({ ...p, purchasePrice: e.target.value }))} /></div>
+              <div className="form-group"><label>土地価格（円）</label><input type="number" value={editingProp.landPrice} onChange={e => setEditingProp(p => ({ ...p, landPrice: e.target.value }))} /></div>
+              {editingProp.structure !== "土地のみ" && (
+                <div className="form-group"><label>建物価格（円）</label><input type="number" value={editingProp.buildingPrice} onChange={e => setEditingProp(p => ({ ...p, buildingPrice: e.target.value }))} /></div>
+              )}
+            </div>
+
+            <div className="modal-section">建物構造・耐用年数</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group">
+                <label>建物構造</label>
+                <select value={editingProp.structure} onChange={e => setEditingProp(p => ({ ...p, structure: e.target.value, remainingLife: STRUCTURES[e.target.value]?.usefulLife || "", buildingPrice: e.target.value === "土地のみ" ? 0 : p.buildingPrice }))}>
+                  {Object.entries(STRUCTURES).map(([k, v]) => (
+                    <option key={k} value={k}>{v.label}{v.usefulLife > 0 ? `（法定${v.usefulLife}年）` : ""}</option>
+                  ))}
+                </select>
+              </div>
+              {editingProp.structure !== "土地のみ" && (
+                <div className="form-group">
+                  <label>取得時残存耐用年数（年）</label>
+                  <input type="number" value={editingProp.remainingLife} onChange={e => setEditingProp(p => ({ ...p, remainingLife: e.target.value }))} placeholder="0=自動計算" />
+                  <div style={{ fontSize: 10, color: "#555", marginTop: 3 }}>0の場合は減価償却年数を自動計算</div>
+                </div>
+              )}
+              {editingProp.structure !== "土地のみ" && (+editingProp.remainingLife === 0 || editingProp.remainingLife === "0") && (
+                <div className="form-group" style={{ gridColumn: "span 2" }}>
+                  <div style={{ background: "#111110", border: "1px solid #9B7EC844", padding: "8px 12px", borderRadius: 1, fontSize: 11, color: "#9B7EC8" }}>
+                    残存耐用年数0のため、法定耐用年数 × 20%（最低2年）で減価償却を自動計算します
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="modal-section">取得時諸経費</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group"><label>仲介手数料（円）</label><input type="number" value={editingProp.expenses_brokerage ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_brokerage: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>登記費用（円）</label><input type="number" value={editingProp.expenses_registration ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_registration: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>不動産取得税（円）</label><input type="number" value={editingProp.expenses_acquisition_tax ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_acquisition_tax: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>印紙代（円）</label><input type="number" value={editingProp.expenses_stamp ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_stamp: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>火災・地震保険（円）</label><input type="number" value={editingProp.expenses_insurance ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_insurance: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group"><label>その他（円）</label><input type="number" value={editingProp.expenses_other ?? ""} onChange={e => setEditingProp(p => ({ ...p, expenses_other: e.target.value }))} placeholder="0" /></div>
+              <div className="form-group" style={{ gridColumn: "span 2" }}>
+                <div style={{ background: "#111110", border: "1px solid #1E1E1C", padding: "10px 12px", borderRadius: 1, display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                  <span style={{ color: "#666" }}>諸経費合計</span>
+                  <span style={{ color: "#C9A84C", fontWeight: 700 }}>{formatYen((+editingProp.expenses_brokerage||0)+(+editingProp.expenses_registration||0)+(+editingProp.expenses_acquisition_tax||0)+(+editingProp.expenses_stamp||0)+(+editingProp.expenses_insurance||0)+(+editingProp.expenses_other||0))}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-section">収支情報</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group"><label>月額家賃（円）</label><input type="number" value={editingProp.monthlyRent} onChange={e => setEditingProp(p => ({ ...p, monthlyRent: e.target.value }))} /></div>
+              <div className="form-group"><label>月額経費（円）</label><input type="number" value={editingProp.monthlyExpenses} onChange={e => setEditingProp(p => ({ ...p, monthlyExpenses: e.target.value }))} /></div>
+            </div>
+
+            <div className="modal-section">固定資産税・都市計画税</div>
+            <div className="form-grid" style={{ marginBottom: 4 }}>
+              <div className="form-group">
+                <label>入力方法</label>
+                <select value={editingProp.propertyTaxMode} onChange={e => setEditingProp(p => ({ ...p, propertyTaxMode: e.target.value }))}>
+                  <option value="auto">自動推計（購入価格×0.3%）</option>
+                  <option value="manual">手動入力</option>
+                </select>
+              </div>
+              {editingProp.propertyTaxMode === "manual" && (
+                <div className="form-group"><label>年額（円）</label><input type="number" value={editingProp.propertyTaxInitial} onChange={e => setEditingProp(p => ({ ...p, propertyTaxInitial: e.target.value }))} /></div>
+              )}
+            </div>
+
+            <div className="modal-section">ローン情報</div>
+            <div style={{ marginBottom: 14 }}>
+              <div style={{ display: "flex", gap: 8 }}>
+                {[["true", "ローンあり"], ["false", "ローンなし（現金購入）"]].map(([v, l]) => (
+                  <button key={v} onClick={() => setEditingProp(p => ({ ...p, hasLoan: v === "true" }))}
+                    style={{ flex: 1, padding: "8px", fontSize: 12, cursor: "pointer", border: `1px solid ${String(editingProp.hasLoan ?? true) === v ? "#C9A84C" : "#2A2A26"}`, background: String(editingProp.hasLoan ?? true) === v ? "#C9A84C11" : "none", color: String(editingProp.hasLoan ?? true) === v ? "#C9A84C" : "#666", borderRadius: 1, fontFamily: "'Noto Serif JP', serif" }}>{l}</button>
+                ))}
+              </div>
+            </div>
+            {(editingProp.hasLoan ?? true) && (
+              <div className="form-grid" style={{ marginBottom: 22 }}>
+                <div className="form-group"><label>ローン金額（円）</label><input type="number" value={editingProp.loanAmount} onChange={e => setEditingProp(p => ({ ...p, loanAmount: e.target.value }))} /></div>
+                <div className="form-group"><label>金利（%）</label><input type="number" step="0.1" value={editingProp.loanRate} onChange={e => setEditingProp(p => ({ ...p, loanRate: e.target.value }))} /></div>
+                <div className="form-group"><label>返済年数（年）</label><input type="number" value={editingProp.loanYears} onChange={e => setEditingProp(p => ({ ...p, loanYears: e.target.value }))} /></div>
+                <div className="form-group"><label>ローン開始年</label><input type="number" value={editingProp.loanStartYear} onChange={e => setEditingProp(p => ({ ...p, loanStartYear: e.target.value }))} /></div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
+              <button className="btn-primary" onClick={saveProperty} style={{ flex: 1 }} disabled={!editingProp.name}>保存する</button>
+              <button className="btn-ghost" onClick={() => setEditingProp(null)} style={{ flex: 1 }}>キャンセル</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
